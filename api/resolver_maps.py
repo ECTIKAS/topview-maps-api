@@ -2,8 +2,9 @@ from http.server import BaseHTTPRequestHandler
 import json
 import os
 import re
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, unquote, urlparse
-import requests
+from urllib.request import Request, build_opener, HTTPRedirectHandler
 
 
 USER_AGENT = (
@@ -77,25 +78,31 @@ def extraer_nombre_html(html: str) -> str:
     return ""
 
 
-def resolver_con_requests(url_corta: str):
+def _http_get_json(url: str, headers: dict, timeout: int = 6):
+    req = Request(url, headers=headers)
+    opener = build_opener(HTTPRedirectHandler())
+    with opener.open(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="ignore")
+        return json.loads(raw)
+
+
+def resolver_con_urllib(url_corta: str):
     headers = {
         "User-Agent": USER_AGENT,
         "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+        "Cookie": "CONSENT=YES+cb.20210720-07-p0.es+FX+410",
     }
-    cookies = {
-        "CONSENT": "YES+cb.20210720-07-p0.es+FX+410",
-    }
+    url_final = url_corta
+    html = ""
     try:
-        resp = requests.get(
-            url_corta,
-            headers=headers,
-            cookies=cookies,
-            allow_redirects=True,
-            timeout=10,
-        )
-        url_final = resp.url or url_corta
-        html = resp.text or ""
-    except Exception:
+        req = Request(url_corta, headers=headers)
+        opener = build_opener(HTTPRedirectHandler())
+        with opener.open(req, timeout=10) as resp:
+            url_final = resp.geturl() or url_corta
+            html = resp.read(300000).decode("utf-8", errors="ignore")
+    except HTTPError as exc:
+        url_final = exc.geturl() or url_corta
+    except (URLError, Exception):
         return url_corta, "", None
 
     coords = extraer_coords(url_final) or extraer_coords(html)
@@ -118,8 +125,7 @@ def buscar_bar_cercano(lat: float, lng: float):
                 "https://maps.googleapis.com/maps/api/place/nearbysearch/json"
                 f"?location={lat},{lng}&radius=25&type=bar&key={quote(api_key)}"
             )
-            r = requests.get(endpoint, headers={"User-Agent": USER_AGENT}, timeout=6)
-            data = r.json()
+            data = _http_get_json(endpoint, {"User-Agent": USER_AGENT}, timeout=6)
             results = data.get("results") or []
             if results:
                 nombre = (results[0].get("name") or "").strip()
@@ -136,8 +142,7 @@ def buscar_bar_cercano(lat: float, lng: float):
             "https://nominatim.openstreetmap.org/reverse"
             f"?format=jsonv2&lat={lat}&lon={lng}&zoom=19&addressdetails=1"
         )
-        r = requests.get(endpoint, headers={"User-Agent": "ObrasTopView/1.0"}, timeout=6)
-        data = r.json()
+        data = _http_get_json(endpoint, {"User-Agent": "ObrasTopView/1.0"}, timeout=6)
         addr = data.get("address") or {}
         nombre = (
             data.get("name")
@@ -161,19 +166,27 @@ def buscar_bar_cercano(lat: float, lng: float):
 
 
 class handler(BaseHTTPRequestHandler):
-    def _set_cors(self, status=200):
+    def _set_cors(self, status=200, body_bytes=b""):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        if body_bytes:
+            self.send_header("Content-Length", str(len(body_bytes)))
         self.end_headers()
+        if body_bytes:
+            self.wfile.write(body_bytes)
 
     def do_OPTIONS(self):
         self._set_cors(204)
 
     def do_GET(self):
         parsed = urlparse(self.path)
+        if parsed.path in ("", "/"):
+            body = json.dumps({"ok": True, "service": "resolver_maps"}).encode("utf-8")
+            self._set_cors(200, body)
+            return
         qs = parse_qs(parsed.query)
         raw = (qs.get("url") or [""])[0]
         self._procesar(raw)
@@ -190,22 +203,21 @@ class handler(BaseHTTPRequestHandler):
     def _procesar(self, raw_texto: str):
         url = extraer_url_limpia(raw_texto)
         if not url:
-            self._set_cors(400)
-            self.wfile.write(json.dumps({"ok": False, "error": "URL inválida"}).encode("utf-8"))
+            body = json.dumps({"ok": False, "error": "URL inválida"}).encode("utf-8")
+            self._set_cors(400, body)
             return
 
-        url_final, html, coords = resolver_con_requests(url)
+        url_final, html, coords = resolver_con_urllib(url)
         if not coords:
-            self._set_cors(422)
-            self.wfile.write(
-                json.dumps(
-                    {
-                        "ok": False,
-                        "url_final": url_final,
-                        "error": "No se pudieron extraer coordenadas del enlace",
-                    }
-                ).encode("utf-8")
-            )
+            body = json.dumps(
+                {
+                    "ok": False,
+                    "url_final": url_final,
+                    "error": "No se pudieron extraer coordenadas del enlace",
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            self._set_cors(422, body)
             return
 
         lat, lng = coords
@@ -214,17 +226,15 @@ class handler(BaseHTTPRequestHandler):
         if not nombre:
             nombre = nombre_geo
 
-        self._set_cors(200)
-        self.wfile.write(
-            json.dumps(
-                {
-                    "ok": True,
-                    "url_final": url_final,
-                    "lat": lat,
-                    "lng": lng,
-                    "nombre": nombre,
-                    "zona": zona,
-                },
-                ensure_ascii=False,
-            ).encode("utf-8")
-        )
+        body = json.dumps(
+            {
+                "ok": True,
+                "url_final": url_final,
+                "lat": lat,
+                "lng": lng,
+                "nombre": nombre,
+                "zona": zona,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        self._set_cors(200, body)
