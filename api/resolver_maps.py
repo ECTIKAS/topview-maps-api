@@ -68,12 +68,16 @@ def separar_nombre_y_zona(direccion: str):
         return "", ""
     partes = [p.strip() for p in direccion.split(",") if p.strip()]
     nombre = partes[0] if partes else ""
-    zona = ""
-    for p in reversed(partes[1:]):
-        if not re.match(r"^\d{5}$", p) and p.lower() not in ("españa", "spain"):
-            zona = p
-            break
-    return nombre, zona
+    resto = [p for p in partes[1:] if p.lower() not in ("españa", "spain")]
+
+    for i, p in enumerate(resto):
+        if re.match(r"^\d{5}$", p) and i > 0:
+            return nombre, resto[i - 1]
+
+    sin_cp = [p for p in resto if not re.match(r"^\d{5}$", p)]
+    if len(sin_cp) >= 2:
+        return nombre, sin_cp[-2]
+    return nombre, (sin_cp[-1] if sin_cp else "")
 
 
 def _http_get_json(url: str, headers: dict, timeout: int = 6):
