@@ -3,31 +3,42 @@ import json
 import os
 import re
 from urllib.parse import parse_qs, quote, unquote, urlparse
-from urllib.request import Request, urlopen
+import requests
 
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
+
+PATRONES_COORDS = [
+    r"!3d(-?\d{1,2}(?:\.\d+)?)!4d(-?\d{1,3}(?:\.\d+)?)",
+    r"@(-?\d{1,2}(?:\.\d+)?),\s*(-?\d{1,3}(?:\.\d+)?)",
+    r"[?&](?:q|query|ll)=(-?\d{1,2}(?:\.\d+)?),\s*(-?\d{1,3}(?:\.\d+)?)",
+    r"ll=(-?\d{1,2}(?:\.\d+)?),\s*(-?\d{1,3}(?:\.\d+)?)",
+    r"center=(-?\d{1,2}(?:\.\d+)?)%2C(-?\d{1,3}(?:\.\d+)?)",
+]
+
+
+def extraer_url_limpia(texto: str) -> str:
+    if not texto:
+        return ""
+    m = re.search(r"https?://\S+", texto.strip())
+    if not m:
+        return ""
+    return m.group(0).rstrip(").,;\"'")
 
 
 def extraer_coords(texto: str):
     if not texto:
         return None
-
-    m34 = re.findall(r"!3d(-?\d{1,2}(?:\.\d+)?)!4d(-?\d{1,3}(?:\.\d+)?)", texto)
-    if m34:
-        return float(m34[-1][0]), float(m34[-1][1])
-
-    m_at = re.search(r"@(-?\d{1,2}(?:\.\d+)?),\s*(-?\d{1,3}(?:\.\d+)?)", texto)
-    if m_at:
-        return float(m_at.group(1)), float(m_at.group(2))
-
-    m_q = re.search(r"[?&](?:q|query|ll)=(-?\d{1,2}(?:\.\d+)?),\s*(-?\d{1,3}(?:\.\d+)?)", texto)
-    if m_q:
-        return float(m_q.group(1)), float(m_q.group(2))
-
+    for patron in PATRONES_COORDS:
+        matches = list(re.finditer(patron, texto))
+        if matches:
+            m = matches[-1] if "!3d" in patron else matches[0]
+            lat, lng = float(m.group(1)), float(m.group(2))
+            if -90 <= lat <= 90 and -180 <= lng <= 180:
+                return lat, lng
     return None
 
 
@@ -51,33 +62,49 @@ def extraer_nombre_url(url: str) -> str:
     return ""
 
 
-def seguir_redireccion(url: str):
-    actual = url
-    html = ""
-    for _ in range(8):
-        req = Request(
-            actual,
-            headers={
-                "User-Agent": USER_AGENT,
-                "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
-            },
-        )
-        try:
-            with urlopen(req, timeout=8) as resp:
-                final_url = resp.geturl() or actual
-                cuerpo = resp.read(250000).decode("utf-8", errors="ignore")
-                return final_url, cuerpo
-        except Exception as exc:
-            headers = getattr(exc, "headers", None)
-            loc = headers.get("Location") if headers else None
-            if not loc:
-                break
-            actual = loc if loc.startswith("http") else f"https://www.google.com{loc}"
+def extraer_nombre_html(html: str) -> str:
+    if not html:
+        return ""
+    for patron in [
+        r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']',
+        r"<title[^>]*>([^<]+)</title>",
+    ]:
+        m = re.search(patron, html, re.IGNORECASE)
+        if m:
+            titulo = re.sub(r"\s*[-–|]\s*Google Maps.*$", "", m.group(1), flags=re.IGNORECASE).strip()
+            if titulo and titulo.lower() not in ("google maps", "antes de ir a google maps"):
+                return titulo
+    return ""
 
-    m_meta = re.search(r'url=([^"\'\s;>]+)', html, re.IGNORECASE)
-    if m_meta:
-        actual = unquote(m_meta.group(1))
-    return actual, html
+
+def resolver_con_requests(url_corta: str):
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+    }
+    cookies = {
+        "CONSENT": "YES+cb.20210720-07-p0.es+FX+410",
+    }
+    try:
+        resp = requests.get(
+            url_corta,
+            headers=headers,
+            cookies=cookies,
+            allow_redirects=True,
+            timeout=10,
+        )
+        url_final = resp.url or url_corta
+        html = resp.text or ""
+    except Exception:
+        return url_corta, "", None
+
+    coords = extraer_coords(url_final) or extraer_coords(html)
+    if not coords:
+        m_canon = re.search(r"https://www\.google\.[a-z.]+/maps[^\s\"'<>)]+", html)
+        if m_canon:
+            url_final = m_canon.group(0)
+            coords = extraer_coords(url_final)
+    return url_final, html, coords
 
 
 def buscar_bar_cercano(lat: float, lng: float):
@@ -91,17 +118,16 @@ def buscar_bar_cercano(lat: float, lng: float):
                 "https://maps.googleapis.com/maps/api/place/nearbysearch/json"
                 f"?location={lat},{lng}&radius=25&type=bar&key={quote(api_key)}"
             )
-            req = Request(endpoint, headers={"User-Agent": USER_AGENT})
-            with urlopen(req, timeout=6) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-                results = data.get("results") or []
-                if results:
-                    nombre = (results[0].get("name") or "").strip()
-                    vicinity = (results[0].get("vicinity") or "").strip()
-                    if vicinity:
-                        zona = vicinity.split(",")[-1].strip()
-                    if nombre:
-                        return nombre, zona
+            r = requests.get(endpoint, headers={"User-Agent": USER_AGENT}, timeout=6)
+            data = r.json()
+            results = data.get("results") or []
+            if results:
+                nombre = (results[0].get("name") or "").strip()
+                vicinity = (results[0].get("vicinity") or "").strip()
+                if vicinity:
+                    zona = vicinity.split(",")[-1].strip()
+                if nombre:
+                    return nombre, zona
         except Exception:
             pass
 
@@ -110,25 +136,24 @@ def buscar_bar_cercano(lat: float, lng: float):
             "https://nominatim.openstreetmap.org/reverse"
             f"?format=jsonv2&lat={lat}&lon={lng}&zoom=19&addressdetails=1"
         )
-        req = Request(endpoint, headers={"User-Agent": "ObrasTopView/1.0"})
-        with urlopen(req, timeout=6) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            addr = data.get("address") or {}
-            nombre = (
-                data.get("name")
-                or addr.get("amenity")
-                or addr.get("bar")
-                or addr.get("pub")
-                or addr.get("cafe")
-                or ""
-            ).strip()
-            zona = (
-                addr.get("city")
-                or addr.get("town")
-                or addr.get("village")
-                or addr.get("suburb")
-                or ""
-            ).strip()
+        r = requests.get(endpoint, headers={"User-Agent": "ObrasTopView/1.0"}, timeout=6)
+        data = r.json()
+        addr = data.get("address") or {}
+        nombre = (
+            data.get("name")
+            or addr.get("amenity")
+            or addr.get("bar")
+            or addr.get("pub")
+            or addr.get("cafe")
+            or ""
+        ).strip()
+        zona = (
+            addr.get("city")
+            or addr.get("town")
+            or addr.get("village")
+            or addr.get("suburb")
+            or ""
+        ).strip()
     except Exception:
         pass
 
@@ -150,60 +175,56 @@ class handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
-        url = (qs.get("url") or [""])[0].strip()
-        self._procesar(url)
+        raw = (qs.get("url") or [""])[0]
+        self._procesar(raw)
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0") or "0")
-        raw = self.rfile.read(length).decode("utf-8", errors="ignore") if length > 0 else "{}"
+        raw_body = self.rfile.read(length).decode("utf-8", errors="ignore") if length > 0 else "{}"
         try:
-            body = json.loads(raw)
+            body = json.loads(raw_body)
         except Exception:
             body = {}
-        url = str(body.get("url") or "").strip()
-        self._procesar(url)
+        self._procesar(str(body.get("url") or ""))
 
-    def _procesar(self, url: str):
-        if not url or not re.match(r"^https?://", url, re.IGNORECASE):
+    def _procesar(self, raw_texto: str):
+        url = extraer_url_limpia(raw_texto)
+        if not url:
             self._set_cors(400)
             self.wfile.write(json.dumps({"ok": False, "error": "URL inválida"}).encode("utf-8"))
             return
 
-        url_final, html = seguir_redireccion(url)
-        coords = extraer_coords(url_final) or extraer_coords(html)
-
-        if not coords:
-            m_canon = re.search(r"https://www\.google\.[a-z.]+/maps[^\s\"'<>)]+", html)
-            if m_canon:
-                url_final = m_canon.group(0)
-                coords = extraer_coords(url_final)
-
+        url_final, html, coords = resolver_con_requests(url)
         if not coords:
             self._set_cors(422)
             self.wfile.write(
-                json.dumps({
-                    "ok": False,
-                    "url_final": url_final,
-                    "error": "No se pudieron extraer coordenadas del enlace",
-                }).encode("utf-8")
+                json.dumps(
+                    {
+                        "ok": False,
+                        "url_final": url_final,
+                        "error": "No se pudieron extraer coordenadas del enlace",
+                    }
+                ).encode("utf-8")
             )
             return
 
         lat, lng = coords
-        nombre = extraer_nombre_url(url_final)
-        _, zona = buscar_bar_cercano(lat, lng)
+        nombre = extraer_nombre_url(url_final) or extraer_nombre_html(html)
+        nombre_geo, zona = buscar_bar_cercano(lat, lng)
         if not nombre:
-            nombre, zona_fallback = buscar_bar_cercano(lat, lng)
-            zona = zona or zona_fallback
+            nombre = nombre_geo
 
         self._set_cors(200)
         self.wfile.write(
-            json.dumps({
-                "ok": True,
-                "url_final": url_final,
-                "lat": lat,
-                "lng": lng,
-                "nombre": nombre,
-                "zona": zona,
-            }, ensure_ascii=False).encode("utf-8")
+            json.dumps(
+                {
+                    "ok": True,
+                    "url_final": url_final,
+                    "lat": lat,
+                    "lng": lng,
+                    "nombre": nombre,
+                    "zona": zona,
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
         )
