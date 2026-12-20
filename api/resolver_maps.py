@@ -1,24 +1,28 @@
 from http.server import BaseHTTPRequestHandler
 import html as html_lib
 import json
-import os
 import re
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-
-USER_AGENT_ANDROID = (
-    "Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/AP2A.240905.003) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-)
+USER_AGENTS = [
+    (
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/AP2A.240905.003) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    ),
+    (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+]
 
 PATRONES_COORDS = [
     r"!3d(-?\d{1,2}(?:\.\d+)?)!4d(-?\d{1,3}(?:\.\d+)?)",
     r"@(-?\d{1,2}(?:\.\d+)?),\s*(-?\d{1,3}(?:\.\d+)?)",
     r"[?&](?:q|query|ll|daddr|saddr)=(-?\d{1,2}(?:\.\d+)?),\s*(-?\d{1,3}(?:\.\d+)?)",
     r"center=(-?\d{1,2}(?:\.\d+)?)%2C(-?\d{1,3}(?:\.\d+)?)",
-    r'\[null,null,(-?\d{1,2}\.\d{4,}),(-?\d{1,3}\.\d{4,})\]',
+    r"\[null,null,(-?\d{1,2}\.\d{4,}),(-?\d{1,3}\.\d{4,})\]",
 ]
 
 
@@ -36,17 +40,14 @@ def extraer_url_limpia(texto: str) -> str:
     return m.group(0).rstrip(").,;\"'")
 
 
-def desempaquetar_url_android(url: str) -> str:
+def desempaquetar_url(url: str) -> str:
     if not url:
         return ""
     actual = html_lib.unescape(url.strip())
-
-    # Si viene envuelta en intent://...#Intent;...;S.browser_fallback_url=...;end
     if actual.lower().startswith("intent://"):
         m_fb = re.search(r"S\.browser_fallback_url=([^;]+)", actual)
         if m_fb:
             actual = unquote(m_fb.group(1))
-
     parsed = urlparse(actual)
     qs = parse_qs(parsed.query)
     for clave in ("link", "url", "continue", "q"):
@@ -79,7 +80,6 @@ def extraer_direccion_url(url: str) -> str:
         texto = unquote(m_place.group(1).replace("+", " ")).strip()
         if texto and not texto.startswith("@"):
             return texto
-
     parsed = urlparse(url)
     qs = parse_qs(parsed.query)
     for key in ("q", "query"):
@@ -97,11 +97,9 @@ def separar_nombre_y_zona(direccion: str):
     partes = [p.strip() for p in direccion.split(",") if p.strip()]
     nombre = partes[0] if partes else ""
     resto = [p for p in partes[1:] if p.lower() not in ("españa", "spain")]
-
     for i, p in enumerate(resto):
         if re.match(r"^\d{5}$", p) and i > 0:
             return nombre, resto[i - 1]
-
     sin_cp = [p for p in resto if not re.match(r"^\d{5}$", p)]
     if len(sin_cp) >= 2:
         return nombre, sin_cp[-2]
@@ -111,41 +109,42 @@ def separar_nombre_y_zona(direccion: str):
 def extraer_url_de_html(cuerpo: str, base_url: str) -> str:
     if not cuerpo:
         return ""
-
-    m_meta = re.search(
+    for pat in (
+        r'<meta[^>]+property=["\']og:url["\'][^>]+content=["\']([^"\']+)',
+        r'<link[^>]+rel=["\']canonical["\'][^>]+href=["\']([^"\']+)',
         r'<meta[^>]+http-equiv=["\']?refresh["\']?[^>]+content=["\'][^"\']*url=([^"\'>\s]+)',
-        cuerpo,
-        flags=re.IGNORECASE,
-    )
-    if m_meta:
-        destino = html_lib.unescape(m_meta.group(1).strip().strip("'\""))
-        return desempaquetar_url_android(urljoin(base_url, destino))
+    ):
+        m = re.search(pat, cuerpo, flags=re.IGNORECASE)
+        if m:
+            candidata = desempaquetar_url(urljoin(base_url, html_lib.unescape(m.group(1).strip())))
+            if "google.com/maps" in candidata or "maps.google." in candidata:
+                return candidata
 
     for pat in (
         r'https?://(?:www\.)?google\.[a-z.]+/maps/place/[^"\'\\\s<>]+',
         r'https?://(?:www\.)?google\.[a-z.]+/maps/[^"\'\\\s<>]+',
         r'https?://maps\.google\.[a-z.]+/[^"\'\\\s<>]+',
-        r'intent://[^"\'\\\s<>]+',
     ):
         m = re.search(pat, cuerpo, flags=re.IGNORECASE)
         if m:
             candidata = html_lib.unescape(m.group(0)).replace("\\u0026", "&").replace("\\/", "/")
-            candidata = desempaquetar_url_android(candidata)
+            candidata = desempaquetar_url(candidata)
             if "google.com/maps" in candidata or "maps.google." in candidata:
                 return candidata
-
     return ""
 
 
-def resolver_url_y_html(url_corta: str):
+def _seguir_cadena(url_inicial: str, user_agent: str, con_cookie: bool):
     headers = {
-        "User-Agent": USER_AGENT_ANDROID,
+        "User-Agent": user_agent,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
-        "Cookie": "CONSENT=YES+cb.20210720-07-p0.es+FX+410; SOCS=CAESEwgDEgk0ODE3Nzk3ODEaAmVzIAEaBgiA_LyuBg",
     }
+    if con_cookie:
+        headers["Cookie"] = "CONSENT=YES+cb.20210720-07-p0.es+FX+410; SOCS=CAESEwgDEgk0ODE3Nzk3ODEaAmVzIAEaBgiA_LyuBg"
+
     opener = build_opener(_NoRedirectHandler())
-    url_actual = desempaquetar_url_android(url_corta)
+    url_actual = desempaquetar_url(url_inicial)
     cuerpo_final = ""
     vistas = set()
 
@@ -153,7 +152,6 @@ def resolver_url_y_html(url_corta: str):
         if not url_actual or url_actual in vistas:
             break
         vistas.add(url_actual)
-
         req = Request(url_actual, headers=headers, method="GET")
         try:
             with opener.open(req, timeout=8) as resp:
@@ -168,7 +166,7 @@ def resolver_url_y_html(url_corta: str):
         except HTTPError as exc:
             location = exc.headers.get("Location") if exc.headers else None
             if exc.code in (301, 302, 303, 307, 308) and location:
-                url_actual = desempaquetar_url_android(urljoin(url_actual, html_lib.unescape(location)))
+                url_actual = desempaquetar_url(urljoin(url_actual, html_lib.unescape(location)))
                 continue
             break
         except (URLError, Exception):
@@ -177,42 +175,36 @@ def resolver_url_y_html(url_corta: str):
     return url_actual, cuerpo_final
 
 
-def _http_get_json(url: str, headers: dict, timeout: int = 6):
-    req = Request(url, headers=headers)
-    opener = build_opener(HTTPRedirectHandler())
-    with opener.open(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8", errors="ignore")
-        return json.loads(raw)
+def resolver_url_y_html(url_corta: str):
+    mejor_url, mejor_html = url_corta, ""
+    for ua in USER_AGENTS:
+        for con_cookie in (False, True):
+            url_cand, html_cand = _seguir_cadena(url_corta, ua, con_cookie)
+            if html_cand and not mejor_html:
+                mejor_html = html_cand
+            if url_cand != url_corta and ("google.com/maps" in url_cand or "maps.google." in url_cand):
+                mejor_url = url_cand
+                if html_cand:
+                    mejor_html = html_cand
+                if extraer_coords_texto(url_cand) or "/maps/place/" in url_cand:
+                    return mejor_url, mejor_html
+    return mejor_url, mejor_html
 
 
-def geocodificar_direccion(direccion: str):
+def geocodificar_nominatim(direccion: str):
     if not direccion:
         return None
-    api_key = os.environ.get("GOOGLE_MAPS_API_KEY", "").strip()
-    if api_key:
-        try:
-            endpoint = (
-                "https://maps.googleapis.com/maps/api/geocode/json"
-                f"?address={quote(direccion)}&region=es&key={quote(api_key)}"
-            )
-            data = _http_get_json(endpoint, {"User-Agent": USER_AGENT_ANDROID}, timeout=6)
-            results = data.get("results") or []
-            if results:
-                loc = (results[0].get("geometry") or {}).get("location") or {}
-                if "lat" in loc and "lng" in loc:
-                    return float(loc["lat"]), float(loc["lng"])
-        except Exception:
-            pass
-
     try:
         endpoint = (
             "https://nominatim.openstreetmap.org/search"
             f"?format=jsonv2&limit=1&countrycodes=es&q={quote(direccion)}"
         )
-        data = _http_get_json(endpoint, {"User-Agent": "ObrasTopView/1.0"}, timeout=6)
+        req = Request(endpoint, headers={"User-Agent": "ObrasTopView/1.0"})
+        opener = build_opener(HTTPRedirectHandler())
+        with opener.open(req, timeout=6) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
         if isinstance(data, list) and data:
-            lat = float(data[0]["lat"])
-            lng = float(data[0]["lon"])
+            lat, lng = float(data[0]["lat"]), float(data[0]["lon"])
             if -90 <= lat <= 90 and -180 <= lng <= 180:
                 return lat, lng
     except Exception:
@@ -245,8 +237,7 @@ class handler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "service": "resolver_maps"})
             return
         qs = parse_qs(parsed.query)
-        raw = (qs.get("url") or [""])[0]
-        self._procesar(raw)
+        self._procesar((qs.get("url") or [""])[0])
 
     def do_POST(self):
         try:
@@ -285,9 +276,13 @@ class handler(BaseHTTPRequestHandler):
             if coords:
                 origen_coords = "html"
         if not coords and direccion:
-            coords = geocodificar_direccion(direccion)
+            coords = geocodificar_nominatim(direccion)
             if coords:
-                origen_coords = "geocoding"
+                origen_coords = "nominatim"
+
+        if coords and ("google.com/maps" not in url_final and "maps.google." not in url_final):
+            lat, lng = coords
+            url_final = f"https://www.google.com/maps/search/?api=1&query={lat:.6f},{lng:.6f}"
 
         expandida = url_final != url and ("google.com/maps" in url_final or "maps.google." in url_final)
         if not coords:
