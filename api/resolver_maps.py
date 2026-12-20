@@ -1,15 +1,16 @@
 from http.server import BaseHTTPRequestHandler
+import html as html_lib
 import json
 import os
 import re
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 )
 
 PATRONES_COORDS_URL = [
@@ -21,6 +22,11 @@ PATRONES_COORDS_URL = [
 ]
 
 
+class _NoRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def extraer_url_limpia(texto: str) -> str:
     if not texto:
         return ""
@@ -30,11 +36,11 @@ def extraer_url_limpia(texto: str) -> str:
     return m.group(0).rstrip(").,;\"'")
 
 
-def extraer_coords_url(url: str):
-    if not url:
+def extraer_coords_url(texto: str):
+    if not texto:
         return None
     for patron in PATRONES_COORDS_URL:
-        matches = list(re.finditer(patron, url))
+        matches = list(re.finditer(patron, texto))
         if matches:
             m = matches[-1] if "!3d" in patron else matches[0]
             lat, lng = float(m.group(1)), float(m.group(2))
@@ -80,32 +86,82 @@ def separar_nombre_y_zona(direccion: str):
     return nombre, (sin_cp[-1] if sin_cp else "")
 
 
+def extraer_url_de_html(cuerpo: str, base_url: str) -> str:
+    if not cuerpo:
+        return ""
+
+    # Meta refresh
+    m_meta = re.search(
+        r'<meta[^>]+http-equiv=["\']?refresh["\']?[^>]+content=["\'][^"\']*url=([^"\'>\s]+)',
+        cuerpo,
+        flags=re.IGNORECASE,
+    )
+    if m_meta:
+        destino = html_lib.unescape(m_meta.group(1).strip().strip("'\""))
+        return urljoin(base_url, destino)
+
+    # Enlace directo a google.com/maps dentro del HTML
+    for pat in (
+        r'https?://(?:www\.)?google\.[a-z.]+/maps/[^"\'\\\s<>]+',
+        r'https?://maps\.google\.[a-z.]+/[^"\'\\\s<>]+',
+    ):
+        m = re.search(pat, cuerpo, flags=re.IGNORECASE)
+        if m:
+            candidata = html_lib.unescape(m.group(0)).replace("\\u0026", "&").replace("\\/", "/")
+            if "/maps/place/" in candidata or "@" in candidata or "q=" in candidata:
+                return candidata
+
+    # Parámetro continue= en consentimiento
+    m_cont = re.search(r'[?&]continue=([^"&\'<>]+)', cuerpo)
+    if m_cont:
+        candidata = unquote(html_lib.unescape(m_cont.group(1)))
+        if candidata.startswith("http"):
+            return candidata
+
+    return ""
+
+
+def resolver_url_y_html(url_corta: str):
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+        "Cookie": "CONSENT=YES+cb.20210720-07-p0.es+FX+410; SOCS=CAESEwgDEgk0ODE3Nzk3ODEaAmVzIAEaBgiA_LyuBg",
+    }
+    opener = build_opener(_NoRedirectHandler())
+    url_actual = url_corta
+    cuerpo_final = ""
+
+    for _ in range(8):
+        req = Request(url_actual, headers=headers, method="GET")
+        try:
+            with opener.open(req, timeout=8) as resp:
+                cuerpo_final = resp.read(262144).decode("utf-8", errors="ignore")
+                siguiente = extraer_url_de_html(cuerpo_final, url_actual)
+                if siguiente and siguiente != url_actual and "consent.google" not in siguiente:
+                    url_actual = siguiente
+                    if extraer_coords_url(url_actual) or "/maps/place/" in url_actual:
+                        break
+                    continue
+                break
+        except HTTPError as exc:
+            location = exc.headers.get("Location") if exc.headers else None
+            if exc.code in (301, 302, 303, 307, 308) and location:
+                url_actual = urljoin(url_actual, html_lib.unescape(location))
+                continue
+            break
+        except (URLError, Exception):
+            break
+
+    return url_actual, cuerpo_final
+
+
 def _http_get_json(url: str, headers: dict, timeout: int = 6):
     req = Request(url, headers=headers)
     opener = build_opener(HTTPRedirectHandler())
     with opener.open(req, timeout=timeout) as resp:
         raw = resp.read().decode("utf-8", errors="ignore")
         return json.loads(raw)
-
-
-def resolver_url_final(url_corta: str) -> str:
-    headers = {
-        "User-Agent": USER_AGENT,
-        "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
-        "Cookie": "CONSENT=YES+cb.20210720-07-p0.es+FX+410",
-    }
-    url_final = url_corta
-    try:
-        req = Request(url_corta, headers=headers)
-        opener = build_opener(HTTPRedirectHandler())
-        with opener.open(req, timeout=10) as resp:
-            url_final = resp.geturl() or url_corta
-            resp.read(16384)
-    except HTTPError as exc:
-        url_final = exc.geturl() or url_corta
-    except (URLError, Exception):
-        return url_corta
-    return url_final
 
 
 def geocodificar_direccion(direccion: str):
@@ -144,33 +200,38 @@ def geocodificar_direccion(direccion: str):
 
 
 class handler(BaseHTTPRequestHandler):
-    def _set_cors(self, status=200, body_bytes=b""):
+    def _send_json(self, status: int, payload: dict):
+        body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        if body_bytes:
-            self.send_header("Content-Length", str(len(body_bytes)))
+        self.send_header("Content-Length", str(len(body_bytes)))
         self.end_headers()
-        if body_bytes:
-            self.wfile.write(body_bytes)
+        self.wfile.write(body_bytes)
 
     def do_OPTIONS(self):
-        self._set_cors(204)
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
 
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path in ("", "/"):
-            body = json.dumps({"ok": True, "service": "resolver_maps"}).encode("utf-8")
-            self._set_cors(200, body)
+            self._send_json(200, {"ok": True, "service": "resolver_maps"})
             return
         qs = parse_qs(parsed.query)
         raw = (qs.get("url") or [""])[0]
         self._procesar(raw)
 
     def do_POST(self):
-        length = int(self.headers.get("Content-Length", "0") or "0")
+        try:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            length = 0
         raw_body = self.rfile.read(length).decode("utf-8", errors="ignore") if length > 0 else "{}"
         try:
             body = json.loads(raw_body)
@@ -181,36 +242,44 @@ class handler(BaseHTTPRequestHandler):
     def _procesar(self, raw_texto: str):
         url = extraer_url_limpia(raw_texto)
         if not url:
-            body = json.dumps({"ok": False, "error": "URL inválida"}).encode("utf-8")
-            self._set_cors(400, body)
+            self._send_json(400, {"ok": False, "error": "URL inválida"})
             return
 
-        url_final = resolver_url_final(url)
+        url_final, cuerpo_html = resolver_url_y_html(url)
         direccion = extraer_direccion_url(url_final)
         nombre, zona = separar_nombre_y_zona(direccion)
 
         coords = extraer_coords_url(url_final)
         origen_coords = "url"
+        if not coords and cuerpo_html:
+            coords = extraer_coords_url(cuerpo_html)
+            if coords:
+                origen_coords = "html"
         if not coords and direccion:
             coords = geocodificar_direccion(direccion)
-            origen_coords = "geocoding"
+            if coords:
+                origen_coords = "geocoding"
 
         if not coords:
-            body = json.dumps(
+            # Devolvemos 200 con ok=False o url_final para que el frontend pueda rellenar el input largo
+            expandida = url_final != url and "google.com/maps" in url_final
+            self._send_json(
+                200 if expandida else 422,
                 {
-                    "ok": False,
+                    "ok": expandida,
                     "url_final": url_final,
+                    "lat": None,
+                    "lng": None,
                     "nombre": nombre,
                     "zona": zona,
                     "error": "No se pudieron obtener coordenadas fiables del enlace",
                 },
-                ensure_ascii=False,
-            ).encode("utf-8")
-            self._set_cors(422, body)
+            )
             return
 
         lat, lng = coords
-        body = json.dumps(
+        self._send_json(
+            200,
             {
                 "ok": True,
                 "url_final": url_final,
@@ -220,6 +289,4 @@ class handler(BaseHTTPRequestHandler):
                 "zona": zona,
                 "origen_coords": origen_coords,
             },
-            ensure_ascii=False,
-        ).encode("utf-8")
-        self._set_cors(200, body)
+        )
