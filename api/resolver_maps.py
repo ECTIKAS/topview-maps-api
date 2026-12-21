@@ -17,18 +17,23 @@ USER_AGENTS = [
     ),
 ]
 
-PATRONES_COORDS = [
+PATRONES_COORDS_URL = [
     r"!3d(-?\d{1,2}(?:\.\d+)?)!4d(-?\d{1,3}(?:\.\d+)?)",
     r"@(-?\d{1,2}(?:\.\d+)?),\s*(-?\d{1,3}(?:\.\d+)?)",
     r"[?&](?:q|query|ll|daddr|saddr)=(-?\d{1,2}(?:\.\d+)?),\s*(-?\d{1,3}(?:\.\d+)?)",
     r"center=(-?\d{1,2}(?:\.\d+)?)%2C(-?\d{1,3}(?:\.\d+)?)",
-    r"\[null,null,(-?\d{1,2}\.\d{4,}),(-?\d{1,3}\.\d{4,})\]",
 ]
 
 
 class _NoRedirectHandler(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+def coords_en_region_malaga(lat: float, lng: float) -> bool:
+    if lat == 0.0 and lng == 0.0:
+        return False
+    return 35.8 <= lat <= 38.8 and -7.6 <= lng <= -1.5
 
 
 def extraer_url_limpia(texto: str) -> str:
@@ -59,15 +64,16 @@ def desempaquetar_url(url: str) -> str:
     return actual
 
 
-def extraer_coords_texto(texto: str):
-    if not texto:
+def extraer_coords_url(url: str):
+    if not url:
         return None
-    for patron in PATRONES_COORDS:
-        matches = list(re.finditer(patron, texto))
+    decod = unquote(url)
+    for patron in PATRONES_COORDS_URL:
+        matches = list(re.finditer(patron, decod))
         if matches:
             m = matches[-1] if "!3d" in patron else matches[0]
             lat, lng = float(m.group(1)), float(m.group(2))
-            if -90 <= lat <= 90 and -180 <= lng <= 180:
+            if coords_en_region_malaga(lat, lng):
                 return lat, lng
     return None
 
@@ -141,7 +147,10 @@ def _seguir_cadena(url_inicial: str, user_agent: str, con_cookie: bool):
         "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
     }
     if con_cookie:
-        headers["Cookie"] = "CONSENT=YES+cb.20210720-07-p0.es+FX+410; SOCS=CAESEwgDEgk0ODE3Nzk3ODEaAmVzIAEaBgiA_LyuBg"
+        headers["Cookie"] = (
+            "CONSENT=YES+cb.20210720-07-p0.es+FX+410; "
+            "SOCS=CAESEwgDEgk0ODE3Nzk3ODEaAmVzIAEaBgiA_LyuBg"
+        )
 
     opener = build_opener(_NoRedirectHandler())
     url_actual = desempaquetar_url(url_inicial)
@@ -159,7 +168,7 @@ def _seguir_cadena(url_inicial: str, user_agent: str, con_cookie: bool):
                 siguiente = extraer_url_de_html(cuerpo_final, url_actual)
                 if siguiente and siguiente not in vistas and "consent.google" not in siguiente:
                     url_actual = siguiente
-                    if extraer_coords_texto(url_actual) and "/maps/place/" in url_actual:
+                    if extraer_coords_url(url_actual) and "/maps/place/" in url_actual:
                         break
                     continue
                 break
@@ -186,29 +195,40 @@ def resolver_url_y_html(url_corta: str):
                 mejor_url = url_cand
                 if html_cand:
                     mejor_html = html_cand
-                if extraer_coords_texto(url_cand) or "/maps/place/" in url_cand:
+                if extraer_coords_url(url_cand) or "/maps/place/" in url_cand:
                     return mejor_url, mejor_html
     return mejor_url, mejor_html
 
 
-def geocodificar_nominatim(direccion: str):
-    if not direccion:
+def geocodificar_nominatim(consulta: str):
+    if not consulta:
         return None
-    try:
-        endpoint = (
-            "https://nominatim.openstreetmap.org/search"
-            f"?format=jsonv2&limit=1&countrycodes=es&q={quote(direccion)}"
-        )
-        req = Request(endpoint, headers={"User-Agent": "ObrasTopView/1.0"})
-        opener = build_opener(HTTPRedirectHandler())
-        with opener.open(req, timeout=6) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-        if isinstance(data, list) and data:
-            lat, lng = float(data[0]["lat"]), float(data[0]["lon"])
-            if -90 <= lat <= 90 and -180 <= lng <= 180:
-                return lat, lng
-    except Exception:
-        pass
+    candidatas = [
+        consulta,
+        re.sub(r"\bC\.\s*", "Calle ", consulta, flags=re.IGNORECASE),
+    ]
+    seen = set()
+    for q in candidatas:
+        q = q.strip()
+        if not q or q in seen:
+            continue
+        seen.add(q)
+        try:
+            endpoint = (
+                "https://nominatim.openstreetmap.org/search"
+                f"?format=jsonv2&limit=1&countrycodes=es"
+                f"&viewbox=-5.6,37.1,-3.8,36.2&bounded=0&q={quote(q)}"
+            )
+            req = Request(endpoint, headers={"User-Agent": "ObrasTopView/1.0"})
+            opener = build_opener(HTTPRedirectHandler())
+            with opener.open(req, timeout=6) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            if isinstance(data, list) and data:
+                lat, lng = float(data[0]["lat"]), float(data[0]["lon"])
+                if coords_en_region_malaga(lat, lng):
+                    return lat, lng
+        except Exception:
+            pass
     return None
 
 
@@ -237,7 +257,14 @@ class handler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "service": "resolver_maps"})
             return
         qs = parse_qs(parsed.query)
-        self._procesar((qs.get("url") or [""])[0])
+        raw_url = (qs.get("url") or [""])[0]
+        raw_q = (qs.get("q") or qs.get("query") or [""])[0]
+        if raw_url:
+            self._procesar_url(raw_url)
+        elif raw_q:
+            self._procesar_texto(raw_q)
+        else:
+            self._send_json(400, {"ok": False, "error": "URL inválida"})
 
     def do_POST(self):
         try:
@@ -249,9 +276,37 @@ class handler(BaseHTTPRequestHandler):
             body = json.loads(raw_body)
         except Exception:
             body = {}
-        self._procesar(str(body.get("url") or ""))
+        raw_url = str(body.get("url") or "")
+        raw_q = str(body.get("q") or body.get("query") or "")
+        if raw_url:
+            self._procesar_url(raw_url)
+        elif raw_q:
+            self._procesar_texto(raw_q)
+        else:
+            self._send_json(400, {"ok": False, "error": "URL inválida"})
 
-    def _procesar(self, raw_texto: str):
+    def _procesar_texto(self, consulta: str):
+        q = consulta.strip()
+        nombre, zona = separar_nombre_y_zona(q)
+        coords = geocodificar_nominatim(q)
+        if not coords:
+            self._send_json(404, {"ok": False, "nombre": nombre, "zona": zona, "error": "Sin coordenadas"})
+            return
+        lat, lng = coords
+        self._send_json(
+            200,
+            {
+                "ok": True,
+                "url_final": f"https://www.google.com/maps/search/?api=1&query={quote(q)}",
+                "lat": lat,
+                "lng": lng,
+                "nombre": nombre or q,
+                "zona": zona,
+                "origen_coords": "nominatim",
+            },
+        )
+
+    def _procesar_url(self, raw_texto: str):
         url = extraer_url_limpia(raw_texto)
         if not url:
             self._send_json(400, {"ok": False, "error": "URL inválida"})
@@ -269,12 +324,8 @@ class handler(BaseHTTPRequestHandler):
                 if titulo and titulo.lower() != "google maps":
                     nombre = titulo
 
-        coords = extraer_coords_texto(url_final)
+        coords = extraer_coords_url(url_final)
         origen_coords = "url"
-        if not coords and cuerpo_html:
-            coords = extraer_coords_texto(cuerpo_html)
-            if coords:
-                origen_coords = "html"
         if not coords and direccion:
             coords = geocodificar_nominatim(direccion)
             if coords:
