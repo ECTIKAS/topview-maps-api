@@ -112,6 +112,40 @@ def separar_nombre_y_zona(direccion: str):
     return nombre, (sin_cp[-1] if sin_cp else "")
 
 
+def construir_consultas_calle(consulta: str):
+    if not consulta:
+        return []
+    limpia = re.sub(r"\bC\.\s*", "Calle ", consulta, flags=re.IGNORECASE).strip()
+    partes = [p.strip() for p in limpia.split(",") if p.strip()]
+    candidatas = []
+
+    if len(partes) >= 2:
+        # Sin nombre comercial (calle + resto)
+        sin_poi = ", ".join(partes[1:])
+        candidatas.append(sin_poi)
+        # Calle + número + CP/Málaga si existen
+        calle_num = partes[1]
+        cp_parte = next((p for p in partes[2:] if re.search(r"\b29\d{3}\b", p)), "")
+        ciudad_parte = next((p for p in partes[2:] if "malaga" in p.lower() or "málaga" in p.lower()), "")
+        zona_parte = next((p for p in partes[2:] if "campanillas" in p.lower()), "")
+        if cp_parte or ciudad_parte:
+            candidatas.append(", ".join([x for x in (calle_num, zona_parte, cp_parte, ciudad_parte or "Málaga") if x]))
+        if zona_parte:
+            candidatas.append(f"{zona_parte}, Málaga, España")
+
+    candidatas.append(limpia)
+    candidatas.append(consulta)
+
+    ordenadas = []
+    vistas = set()
+    for c in candidatas:
+        clave = c.lower()
+        if c and clave not in vistas:
+            vistas.add(clave)
+            ordenadas.append(c)
+    return ordenadas
+
+
 def extraer_url_de_html(cuerpo: str, base_url: str) -> str:
     if not cuerpo:
         return ""
@@ -203,23 +237,20 @@ def resolver_url_y_html(url_corta: str):
 def geocodificar_nominatim(consulta: str):
     if not consulta:
         return None
-    candidatas = [
-        consulta,
-        re.sub(r"\bC\.\s*", "Calle ", consulta, flags=re.IGNORECASE),
-    ]
-    seen = set()
-    for q in candidatas:
-        q = q.strip()
-        if not q or q in seen:
-            continue
-        seen.add(q)
+    for q in construir_consultas_calle(consulta):
         try:
             endpoint = (
                 "https://nominatim.openstreetmap.org/search"
                 f"?format=jsonv2&limit=1&countrycodes=es"
                 f"&viewbox=-5.6,37.1,-3.8,36.2&bounded=0&q={quote(q)}"
             )
-            req = Request(endpoint, headers={"User-Agent": "ObrasTopView/1.0"})
+            req = Request(
+                endpoint,
+                headers={
+                    "User-Agent": "ObrasTopView/1.0 (contacto@topview.local)",
+                    "Accept": "application/json",
+                },
+            )
             opener = build_opener(HTTPRedirectHandler())
             with opener.open(req, timeout=6) as resp:
                 data = json.loads(resp.read().decode("utf-8", errors="ignore"))
